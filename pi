@@ -21,10 +21,14 @@
 #
 #   • The current working directory → same absolute path (read/write)
 #   • Pi's agent state directory    → $CONTAINER_HOME/.pi (read/write)
-#   • Your OpenRouter API key       → injected as an environment variable
-#   • OpenRouter management key     → optional env var for pi-openrouter
+#   • Secrets                       → $HOME/.pi/agent/secrets; each non-blank,
+#                                     non-comment line is a secret name,
+#                                     resolved via Keychain (macOS) or host env
+#                                     var (Linux) and injected as an env var.
+#                                     The file itself is mounted back read-only
 #   • Git identity & SSH signing    → rewritten paths + dedicated signing agent
 #   • GitHub CLI (gh) auth          → read-only mount of ~/.config/gh
+#   • Shared tool config            → read-only mount of ~/.agent, if it exists
 #   • VS Code bridge                → host.docker.internal + extension mount
 #
 # The script also supports the pi0.pi-vscode extension. Set the VS Code
@@ -32,8 +36,10 @@
 #
 # Requirements
 #   • Docker
-#   • macOS Keychain with an item for openrouter.ai (used for the API key,
-#     and optionally the management key)
+#   • Secret names in $HOME/.pi/agent/secrets (optional — see the secrets
+#     section below): on macOS these are looked up in Keychain, on Linux they
+#     come from host environment variables. Running with no secrets at all is
+#     fine; Pi can also use credentials already in ~/.pi/agent/auth.json.
 #   • git (optional — if missing, git identity and signing mounts are skipped)
 #
 # Usage
@@ -71,33 +77,6 @@ docker build \
   --build-arg "APP_GID=$APP_GID" \
   -f Containerfile -t "$IMAGE" "$SCRIPT_DIR" >&2
 
-# ------------------------------------------------------------------------
-# API key and management key
-# ------------------------------------------------------------------------
-# Prefer OPENROUTER_API_KEY / OPENROUTER_MANAGEMENT_KEY from the environment
-# (Linux/Podman/CI). Otherwise fall back to the macOS Keychain. The API key is
-# required; the management key is optional (pi-openrouter prefers it for
-# usage/analytics, model sync, and API key management but works without one).
-# ------------------------------------------------------------------------
-mkdir -p "${HOME}/.pi/agent"
-if [[ -z "${OPENROUTER_API_KEY:-}" ]] && command -v security >/dev/null 2>&1; then
-  OPENROUTER_API_KEY="$(security find-generic-password -s openrouter.ai -a api-key -w 2>/dev/null || true)"
-fi
-if [[ -z "${OPENROUTER_API_KEY:-}" ]]; then
-  echo "Error: set OPENROUTER_API_KEY, or store it in macOS Keychain (service openrouter.ai, account api-key)." >&2
-  exit 1
-fi
-export OPENROUTER_API_KEY
-
-# The management key is optional: missing it is not an error, so there is no
-# guard on this optional read.
-if [[ -z "${OPENROUTER_MANAGEMENT_KEY:-}" ]] && command -v security >/dev/null 2>&1; then
-  OPENROUTER_MANAGEMENT_KEY="$(security find-generic-password -s "openrouter.ai management" -a management-key -w 2>/dev/null || security find-generic-password -s "openrouter management" -a management-key -w 2>/dev/null || security find-generic-password -s openrouter.ai -a management-key -w 2>/dev/null || true)"
-fi
-if [[ -n "${OPENROUTER_MANAGEMENT_KEY:-}" ]]; then
-  export OPENROUTER_MANAGEMENT_KEY
-fi
-
 # Name the container (random number suffix) so cleanup can stop and remove
 # it if it is still around when teardown runs.
 CONTAINER_NAME="pi-sandbox-$((RANDOM))$((RANDOM))"
@@ -113,17 +92,130 @@ DOCKER_ARGS=(
   --shm-size="${PI_SHM_SIZE:-64m}"
   --cpus="${PI_CPUS:-2}"
   --ulimit "nofile=${PI_NOFILE_SOFT:-4096}:${PI_NOFILE_HARD:-8192}"
-  -e OPENROUTER_API_KEY
   -v "$PWD:$PWD"
   -w "$PWD"
   -v "${HOME}/.pi:${CONTAINER_HOME}/.pi"
   -e "PI_CODING_AGENT_DIR=${CONTAINER_HOME}/.pi/agent"
 )
 
-# Forward the optional OpenRouter management key only when one was found, so
-# the container never sees an empty value masquerading as a configured key.
-if [[ -n "${OPENROUTER_MANAGEMENT_KEY:-}" ]]; then
-  DOCKER_ARGS+=(-e OPENROUTER_MANAGEMENT_KEY)
+# ------------------------------------------------------------------------
+# Secrets from ~/.pi/agent/secrets
+# ------------------------------------------------------------------------
+# Each non-blank, non-comment line is the NAME of a secret (leading and
+# trailing whitespace is ignored, which also drops the CR of CRLF files).
+# Names must be valid shell identifiers ([A-Za-z_][A-Za-z0-9_]*); anything
+# else is skipped with a warning.
+#
+# Each name is resolved to a value and injected into the container as an
+# environment variable, in this order:
+#   1. the name is already set in this shell's environment → forwarded as-is
+#   2. otherwise the macOS Keychain (service + account = name), falling back
+#      to a service-only lookup
+#   3. otherwise a warning, and that name is skipped — the launch continues
+#      either way, including when the file is empty or every name misses
+#
+# The file lives inside the bind-mounted ~/.pi, so without further care the
+# container could add names that the NEXT launch would resolve from the host
+# Keychain. It is therefore mounted back read-only, and ~/.pi/agent is mounted
+# as its own mount point so the directory holding that read-only mount cannot
+# itself be renamed out of the way (rename(2) only refuses to move the mount
+# point, not its parent).
+#
+# Caveat: this is defence in depth, not a trust boundary. The container can
+# still read the names, and a container that can modify ~/.pi/agent by other
+# means could still influence the next launch. If the container is not
+# trusted, keep the authoritative file outside the mounted tree instead.
+# ------------------------------------------------------------------------
+mkdir -p "${HOME}/.pi/agent"
+SECRETS_FILE="${HOME}/.pi/agent/secrets"
+
+# A read-only file mount needs an existing source: `-v` on a missing path makes
+# Docker create a root-owned directory at that host path. Creating the file up
+# front (mode 600) also means a container can never be the thing that creates
+# it and seeds names for the next launch to resolve.
+if [[ -L "$SECRETS_FILE" ]]; then
+  echo "Error: $SECRETS_FILE is a symlink; refusing to resolve secrets from it." >&2
+  exit 1
+fi
+if [[ -e "$SECRETS_FILE" && ! -f "$SECRETS_FILE" ]]; then
+  echo "Error: $SECRETS_FILE exists but is not a regular file." >&2
+  exit 1
+fi
+if [[ ! -f "$SECRETS_FILE" ]]; then
+  (umask 077 && : > "$SECRETS_FILE")
+  printf 'Warning: created empty %s; add one secret name per line.\n' "$SECRETS_FILE" >&2
+fi
+
+# Appended after the rw ~/.pi mount above so the more specific mounts shadow
+# the parent. The secrets file is read-only; ~/.pi/agent is mounted on its own
+# so it is a mount point and cannot be renamed away from under that file.
+DOCKER_ARGS+=(
+  -v "${HOME}/.pi/agent:${CONTAINER_HOME}/.pi/agent"
+  -v "${SECRETS_FILE}:${CONTAINER_HOME}/.pi/agent/secrets:ro"
+)
+
+while IFS= read -r line || [[ -n "$line" ]]; do
+  # Strip leading/trailing whitespace
+  name="$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  # Skip empty lines and comments
+  [[ -z "$name" ]] && continue
+  [[ "$name" == \#* ]] && continue
+
+  # Names become environment variables, so they must be valid identifiers.
+  # Skip malformed lines instead of aborting the whole launch.
+  if [[ ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    printf 'Warning: ignoring invalid secret name "%s" (must match [A-Za-z_][A-Za-z0-9_]*).\n' "$name" >&2
+    continue
+  fi
+
+  # Env vars take strict priority over any resolution. Only exported variables
+  # count, which is what "set on the host" means; `printenv` is used rather
+  # than indirect expansion so the loop needs no bash 4.x features and an
+  # empty-but-set variable (NAME=) naturally counts as missing, as documented.
+  val="$(printenv "$name" 2>/dev/null || true)"
+  if [[ -n "$val" ]]; then
+    export "${name}=${val}"
+    DOCKER_ARGS+=(-e "$name")
+    continue
+  fi
+
+  # No env var — try to resolve from Keychain (macOS).
+  if command -v security >/dev/null 2>&1; then
+    # macOS: exact service+account match, then service-only fallback.
+    # stdin is redirected because the read loop above holds the secrets file
+    # on fd 0; a resolver that reads stdin would silently eat lines.
+    val="$(security find-generic-password -s "$name" -a "$name" -w </dev/null 2>/dev/null || true)"
+    if [[ -z "$val" ]]; then
+      val="$(security find-generic-password -s "$name" -w </dev/null 2>/dev/null || true)"
+      if [[ -n "$val" ]]; then
+        # Service-only lookup returns the first matching item, whose account
+        # need not be the one intended, so say so rather than resolving
+        # silently.
+        printf 'Warning: secret "%s" matched by service-only Keychain lookup; an item with a different account may have been used. Create a service+account entry to disambiguate.\n' "$name" >&2
+      fi
+    fi
+    if [[ -n "$val" ]]; then
+      export "${name}=${val}"
+      DOCKER_ARGS+=(-e "$name")
+    else
+      printf 'Warning: secret "%s" not found in macOS Keychain (env var %s unset); skipping.\n' "$name" "$name" >&2
+    fi
+  else
+    # Linux / other platforms: no resolver available.
+    printf 'Warning: secret "%s" not available on this platform (no security CLI; env var %s unset); skipping.\n' "$name" "$name" >&2
+  fi
+done < "$SECRETS_FILE"
+
+# ------------------------------------------------------------------------
+# Extra host directories (read-only)
+# ------------------------------------------------------------------------
+# ~/.agent — commonly used by AI coding tools for shared config and skills.
+# Read-only on purpose: the container only needs to read that config, and a
+# writable mount of an arbitrary tool directory would widen the host surface
+# for no stated requirement (see "Minimal, explicit forwarding" in AGENTS.md).
+# ------------------------------------------------------------------------
+if [[ -d "${HOME}/.agent" ]]; then
+  DOCKER_ARGS+=(-v "${HOME}/.agent:${CONTAINER_HOME}/.agent:ro")
 fi
 
 # Use host.docker.internal on both platforms instead of host networking.

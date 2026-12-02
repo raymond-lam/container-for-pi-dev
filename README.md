@@ -17,7 +17,7 @@
 
 > New to Pi? It's a terminal AI coding agent (in the Claude Code / Cursor-CLI family). This repo only changes *where* it runs.
 
-The companion `pi` script builds the image, injects your API key, and forwards just enough host state (project files, Git identity, GitHub CLI auth) so that the agent behaves as if it were running natively.
+The companion `pi` script builds the image, injects your secrets, and forwards just enough host state (project files, Git identity, GitHub CLI auth) so that the agent behaves as if it were running natively.
 
 ---
 
@@ -27,18 +27,17 @@ The companion `pi` script builds the image, injects your API key, and forwards j
 git clone https://github.com/raymond-lam/container-for-pi-dev.git ~/src/pi-sandbox
 mkdir -p ~/bin && ln -s ~/src/pi-sandbox/pi ~/bin/pi   # ~/bin must be on your PATH
 
-export OPENROUTER_API_KEY=...   # or store in macOS Keychain — see API key setup below
+mkdir -p ~/.pi/agent && echo MY_PROVIDER_API_KEY >> ~/.pi/agent/secrets  # names only — the value must also exist in your env or Keychain
 cd ~/my-project && pi           # first run builds the image; later runs are instant
 ```
 
 You should land at a normal Pi prompt inside the container. `docker ps` shows a
 `pi-sandbox-*` container while it runs; it's removed on exit.
 
-<details><summary>Not on macOS? / Keychain setup</summary>
+<details><summary>Not on macOS?</summary>
 
-On macOS you can store keys in Keychain instead of exporting them: service `openrouter.ai`,
-account `api-key` (and optionally `management-key` for the `pi-openrouter` extension). See
-[API key setup](#api-key-setup).
+Store secret names in `$HOME/.pi/agent/secrets` and set the corresponding environment variables directly.
+See [Secrets via `$HOME/.pi/agent/secrets`](#secrets-via-homepiagentsecrets) for details.
 
 </details>
 
@@ -48,12 +47,9 @@ account `api-key` (and optionally `management-key` for the `pi-openrouter` exten
 
 - **Docker**
 - **socat** on the host (`brew install socat` or `apt install socat`) for SSH commit signing on all platforms, and for the VS Code bridge relay on Linux
-- **OpenRouter API key** — set `OPENROUTER_API_KEY`, or store it in the macOS Keychain
-- **OpenRouter management key** (optional, for the `pi-openrouter` extension) — set `OPENROUTER_MANAGEMENT_KEY`, or store it in the macOS Keychain
+- **Secret names in `$HOME/.pi/agent/secrets`** (optional) — each line is a secret name resolved via Keychain (macOS) or host environment variable (Linux). None is required: with an empty list the launch proceeds, and Pi can still use credentials already stored in `~/.pi/agent/auth.json`
 - **Linux or macOS**
 - `git` (optional — used to forward your Git identity and SSH signing configuration)
-
-> See [API key setup](#api-key-setup) if you are not on macOS.
 
 ---
 
@@ -70,8 +66,9 @@ account `api-key` (and optionally `management-key` for the `pi-openrouter` exten
 | Cost | none | one container per session |
 
 **When not to use it:** single-user local development only. `~/.pi` is mounted read-write
-(credentials and extensions are visible to container processes), an OpenRouter key is
-required, and the signing proxy is an unauthenticated, loopback-bound signature oracle.
+(credentials and extensions are visible to container processes), every secret you list in
+`$HOME/.pi/agent/secrets` is forwarded by name, and the signing proxy is an unauthenticated,
+loopback-bound signature oracle.
 Windows is unsupported outside WSL2.
 
 ---
@@ -82,8 +79,8 @@ Windows is unsupported outside WSL2.
 |---|---|---|
 | Current working directory | Same as host | Read/write — your project files |
 | `~/.pi` (including `~/.pi/agent`) | `/home/pi/.pi` | Read/write, persistent. Includes `agent/auth.json` (provider credentials), settings, extensions, sessions, and caches; all are visible and writable inside the container. Mounting the parent also lets extensions persist sibling files alongside `agent` |
-| OpenRouter API key | `OPENROUTER_API_KEY` env var | Required. From the environment, or fetched from macOS Keychain |
-| OpenRouter management key | `OPENROUTER_MANAGEMENT_KEY` env var | Optional. Used by `pi-openrouter` for usage/analytics, model sync, and API key management. From the environment, or fetched from macOS Keychain; not forwarded when absent |
+| Secrets from `$HOME/.pi/agent/secrets` | env vars per line | Each non-blank, non-comment line is a secret name resolved via macOS Keychain lookup (service + account = name) or host env var (Linux). Names already set as env vars are forwarded as-is; invalid names and missing secrets are skipped with a warning, and the launch continues even if nothing resolves. The file is mounted back read-only, and `~/.pi/agent` is mounted on its own so that read-only mount cannot be renamed out of the way |
+| `~/.agent` | `/home/pi/.agent` | Read-only, only mounted when it exists on the host. Commonly used by AI coding tools for shared config and skills; read-only because the container has no reason to write host tool config. A tool that tries to write there will fail — that is the intended default, not a bug |
 | Git `user.name` / `user.email` | `/home/pi/.gitconfig` | Rewritten with container-native paths. The generated config also explicitly sets `commit.gpgsign`/`tag.gpgsign` (`false` when signing is unavailable) and, when `GH_TOKEN` is injected, a `gh` credential helper for GitHub HTTPS auth |
 | Git SSH signing public key | `/home/pi/.ssh/git-signing.pub` | Only the configured public key file is mounted; a `user.signingkey` that points at a private key is refused rather than mounted. The key pair is verified by fingerprint before signing is enabled |
 | Dedicated SSH signing agent | proxy → ephemeral agent socket | A fresh `ssh-agent` holding only the git signing key is started on the host and proxied via a short-lived `socat` proxy; your personal SSH agent and all private keys stay on the host and are never passed to the container |
@@ -199,19 +196,42 @@ Permission prompts are an agent-tool guardrail, **not a hard security boundary**
 
 ---
 
-## API key setup
+## Secrets via `$HOME/.pi/agent/secrets`
 
-The wrapper uses `OPENROUTER_API_KEY` when it is set, and otherwise reads it from the macOS Keychain via `security` (service `openrouter.ai`, account `api-key`). This key is **required**. On Linux (or in CI), export it or load it from your secret manager:
+All secrets — provider API keys, GitHub tokens, database credentials, anything else the agent needs — are managed through a plain text file at `$HOME/.pi/agent/secrets`. Each non-blank, non-comment line contains **only the name** of a secret. The wrapper resolves each name into an environment variable injected into the container:
 
-```bash
-export OPENROUTER_API_KEY=...
+- **macOS**: looks up the name as both service and account in the Keychain (`security find-generic-password -s NAME -a NAME -w`). If no exact match is found, it falls back to a service-only lookup and warns, because that lookup returns the first item with that service name and may not be the one you meant.
+- **Linux / other platforms**: the host environment variable `NAME` is the only resolution path — there is no Keychain lookup.
+- An environment variable always wins, on every platform: if `NAME` is already set on the host, it is forwarded as-is without re-resolving.
+- A name that cannot be resolved produces a warning on stderr and is skipped. Names that are not valid shell identifiers (letters, digits and underscores only) are skipped with a warning. The launch continues even when no name resolves, so an empty list is valid — Pi then relies on whatever credentials are already in `~/.pi/agent/auth.json`.
+- An environment variable that is set but **empty** counts as missing, so an intentionally empty secret cannot be forwarded this way.
+
+The wrapper creates the file (mode `600`) if it is missing, and refuses to read it if it is a symlink or not a regular file.
+
+Create the file with the secret names you want forwarded:
+
+```
+# ~/.pi/agent/secrets
+ANTHROPIC_API_KEY
+GITHUB_TOKEN
+DATABASE_URL
 ```
 
-An OpenRouter **management key** is optional. The `pi-openrouter` extension prefers it for usage/analytics, model sync, and API key management, but works without one. It is resolved the same way: `OPENROUTER_MANAGEMENT_KEY` from the environment first, otherwise the macOS Keychain (service `openrouter.ai management`, account `management-key`; the alternate service `openrouter management` and legacy service `openrouter.ai` are also checked). When neither is set, the key is simply not forwarded to the container:
+Add a Keychain entry on macOS:
 
 ```bash
-export OPENROUTER_MANAGEMENT_KEY=...
+security add-generic-password -s ANTHROPIC_API_KEY -a ANTHROPIC_API_KEY -w "sk-ant-..."
 ```
+
+Or set it as an environment variable on any platform:
+
+```bash
+export ANTHROPIC_API_KEY="sk-ant-..."
+```
+
+> Migrating from an earlier revision: the Keychain lookup used to be hard-coded to the OpenRouter keys (service `openrouter.ai`, account `api-key`, plus `openrouter.ai management` / `openrouter management` for the optional management key). Those entries are no longer consulted. Re-add them under the new scheme, e.g. `security add-generic-password -s OPENROUTER_API_KEY -a OPENROUTER_API_KEY -w "..."`. A bare `export OPENROUTER_API_KEY=...` is no longer sufficient either — the wrapper only resolves names that are listed in the file, so add `OPENROUTER_API_KEY` to it and keep exporting the value.
+
+> Caveat: the file lives inside the bind-mounted `$HOME/.pi`, so the wrapper mounts it back read-only and mounts `$HOME/.pi/agent` as its own mount point, so the container cannot write the list or rename the directory holding it out of the way. This is defence in depth, not a trust boundary — the container can still read the names, and it is trusted with all of `~/.pi` anyway. If you need the list to be authoritative, keep it outside `~/.pi`.
 
 ---
 
@@ -258,8 +278,9 @@ needed by the Colima setup action.
 
 <details><summary>Does it work on Linux without the macOS Keychain?</summary>
 
-Yes — export `OPENROUTER_API_KEY` (and optionally `OPENROUTER_MANAGEMENT_KEY`). The Keychain
-path only activates when the `security` CLI exists.
+Yes — add secret names to `$HOME/.pi/agent/secrets` and set the corresponding environment variables,
+or create Keychain entries and run from macOS. The script is provider-agnostic: any name in the
+secrets file is resolved via Keychain (macOS) or host env var (Linux).
 
 </details>
 
@@ -288,8 +309,9 @@ key. See <a href="#security-notes">Security notes</a> for the full rationale.
 
 <details><summary>Can I use a provider other than OpenRouter?</summary>
 
-The wrapper currently requires <code>OPENROUTER_API_KEY</code>. Other providers need a change to
-the key-forwarding section of <code>pi</code>.
+Yes — the wrapper is provider-agnostic. Put your provider's API key name in
+`$HOME/.pi/agent/secrets` (e.g. `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) and resolve it via Keychain or
+env var as described above. The agent receives whatever secrets you forward.
 
 </details>
 
