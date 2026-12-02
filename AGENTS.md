@@ -40,8 +40,10 @@ The wrapper (`pi`) builds a container image, injects sensitive credentials (API 
 - **Never** mount `~/.gitconfig` verbatim — it contains host-specific absolute paths.
 - The script reads only the specific values it needs (`user.name`, `user.email`, `user.signingkey`, `gpg.ssh.allowedSignersFile`) and rewrites them with container-native paths.
 - API keys are fetched at runtime and injected as env vars; they are never baked into the image.
+- `$HOME/.pi/agent/secrets` is a plain text file with one secret name per line (created mode 600 if missing; symlinks and non-regular files are refused). Each name is resolved from the host environment first, then from the macOS Keychain, and injected as an env var. An environment variable that is set but empty counts as missing. Invalid and unresolvable names warn and are skipped — the launch continues even if no name resolves, so an empty list is valid. An exported variable alone is still not sufficient: the name must also be listed in the file. Do not list names the wrapper injects itself (for example `GH_TOKEN`); which value the container ends up with is not a supported configuration. The file is mounted back read-only and `~/.pi/agent` is mounted as its own mount point so that read-only mount cannot be renamed out from under it — defence in depth, not a trust boundary.
 - `gh` OAuth token is obtained via `gh auth token` and passed as `GH_TOKEN` — the container never accesses the host keychain directly.
 - `gh` forwarding is `config.yml`-only and read-only; `hosts.yml` is deliberately never mounted. Do not "fix" this perceived gap by adding `hosts.yml`.
+- `~/.agent` is mounted **read-only** at `$CONTAINER_HOME/.agent` when it exists on the host, because AI coding tools commonly keep shared config and skills there. It stays read-only: the container has no reason to write host tool config, and a writable mount of an arbitrary tool directory would widen the host surface for no stated requirement. A container-side tool that tries to write there will fail — if a workflow genuinely needs writes, that is a deliberate change to justify rather than a default.
 
 ### Minimal, explicit forwarding
 - Each mount and env var is justified. If something isn't needed, don't forward it.
@@ -90,8 +92,8 @@ shellcheck pi       # if available — strongly recommended
 - **GitHub CLI:** update the pinned `gh=` version in `Containerfile` to the desired version.
 
 ### Supporting additional OSes
-- The script already reads `OPENROUTER_API_KEY` from the environment first and only falls back to the macOS Keychain when `security` exists. The remaining gap for Linux/Windows is alternate secret stores (pass, 1Password, Windows Credential Manager) and untested Windows specifics.
-- Keep the existing macOS path as the default to avoid breaking existing users.
+- Secret resolution: on macOS names are looked up in Keychain; on Linux they fall back to host env vars. The remaining gap for Windows is alternate secret stores (pass, 1Password, Windows Credential Manager) and untested Windows specifics.
+- Adding new secrets requires no code change — just add names to `$HOME/.pi/agent/secrets`.
 
 ## Things to Be Careful About
 
@@ -105,6 +107,9 @@ shellcheck pi       # if available — strongly recommended
 - The script uses `set -euo pipefail`. Any new command pipelines must handle undefined variables and exit codes explicitly. Watch out for simple assignments with command substitution of *optional* values: under `set -e`, `X=$(git config --global user.name)` aborts the whole script when the key is unset (exit code 1), even though git identity is documented as optional. The same applies to `GH_TOKEN="$(gh auth token)"` when `gh` is installed but unauthenticated. These optional reads (the git config identity keys, `gh auth token`) are already guarded with `|| true`; new optional-value assignments must follow the same pattern.
 - The VS Code bridge URL fallback rewrite applies both `${URL/127.0.0.1/$HOST_ALIAS}` and `${URL/localhost/$HOST_ALIAS}` sequentially, so a URL containing both patterns is fully rewritten. The limitation is that each pattern replaces only its **first** occurrence: a URL containing two occurrences of the same pattern gets only partially rewritten. The socat relay path on Linux handles loopback URLs properly instead.
 - Temp files that are bind-mounted into the container must live on a path Docker can see. The git config staging directory is created with `mktemp -d` under `$TMPDIR` (falling back to `/tmp`). Docker Desktop shares both `/var/folders` (the usual macOS `$TMPDIR`) and `/tmp` by default, and Linux hosts share `/tmp`; users who customize Docker Desktop file sharing must keep that location shared. Only `gitconfig` is mounted, not the whole staging directory, so the cleanup FIFO stays out of the container.
+- The secrets loop in `pi` reads the secrets file on fd 0, so anything invoked inside it must have stdin redirected (the `security` calls use `</dev/null`). A resolver that reads stdin would silently consume the list and drop every other name.
+- The service-only Keychain fallback returns the first item matching the service name, whose account need not be the one intended, so the wrapper warns when it fires. Keep that warning if you touch the resolver; do not resolve silently.
+- CI builds and smoke-tests the image but never runs the wrapper, so the secrets loop and the nested `~/.pi` / `~/.pi/agent` / secrets mounts have no automated coverage. Exercise them by hand when changing that block.
 - `security find-generic-password` is a macOS-specific tool. Guard it or provide fallbacks when adding cross-platform support.
 - The SSH-agent signing proxy exposes an **unauthenticated** signature oracle: keep the bind address as narrow as possible and do not widen it.
 - Docker on macOS can be slow for volume I/O. The `.dockerignore` is intentionally minimal to keep the build context small.
