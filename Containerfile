@@ -58,12 +58,12 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
   && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
     > /etc/apt/sources.list.d/github-cli.list \
   && apt-get update \
-  && apt-get install -y --no-install-recommends gh=2.106.0 \
+  && apt-get install -y --no-install-recommends gh=2.106.1 \
   && rm -rf /var/lib/apt/lists/*
 
 # Install the pi coding agent globally. --ignore-scripts is used because
 # the package does not require any post-install lifecycle scripts.
-RUN npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.7.0
+RUN npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.8.0
 
 # Run as an unprivileged user whose UID/GID can be aligned with the host
 # (the wrapper passes the invoking user's IDs as build args). Matching the
